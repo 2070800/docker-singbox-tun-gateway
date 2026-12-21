@@ -38,6 +38,9 @@ jq -r '.direct_tcp_endpoints | map("\(.server) . \(.server_port)") | join(", ")'
        "$temporary/rendered.json" > "$temporary/direct-tcp-endpoints.nft"
 jq -r '.routed_direct_tcp_endpoints | map("\(.server) . \(.server_port)") | join(", ")' \
        "$temporary/rendered.json" > "$temporary/routed-direct-tcp-endpoints.nft"
+jq -r '.wireguard_udp_endpoints | map("\(.server) . \(.server_port)") | join(", ")' \
+       "$temporary/rendered.json" > "$temporary/wireguard-udp-endpoints.nft"
+mv "$temporary/wireguard-udp-endpoints.nft" "$runtime/wireguard-udp-endpoints.nft"
 mv "$temporary/routed-direct-tcp-endpoints.nft" "$runtime/routed-direct-tcp-endpoints.nft"
 mv "$temporary/socks-endpoints.nft" "$runtime/socks-endpoints.nft"
 mv "$temporary/direct-tcp-endpoints.nft" "$runtime/direct-tcp-endpoints.nft"
