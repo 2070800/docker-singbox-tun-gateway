@@ -2,17 +2,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -eu
 
-# The namespace can outlive the sidecar. Revoke old direct permissions before
+# The namespace can outlive the sidecar. Revoke old endpoint permissions before
 # checking the replacement config, so failure cannot leave them usable.
-revoke_direct_rules=""
-for endpoint_set in direct_tcp_endpoints routed_direct_tcp_endpoints; do
+revoke_rules=""
+for endpoint_set in direct_tcp_endpoints routed_direct_tcp_endpoints wireguard_udp_endpoints; do
   if nft list set inet proxy_guard "$endpoint_set" >/dev/null 2>&1; then
-    revoke_direct_rules="${revoke_direct_rules}flush set inet proxy_guard $endpoint_set
+    revoke_rules="${revoke_rules}flush set inet proxy_guard $endpoint_set
 "
   fi
 done
-if [ -n "$revoke_direct_rules" ]; then
-  printf '%s' "$revoke_direct_rules" | nft -f -
+if [ -n "$revoke_rules" ]; then
+  printf '%s' "$revoke_rules" | nft -f -
 fi
 
 # Render variables and validate every endpoint before any nft interpolation.
@@ -31,6 +31,12 @@ ROUTED_DIRECT_TCP_PAIRS="$(cat /run/sing-box/routed-direct-tcp-endpoints.nft)"
 ROUTED_DIRECT_TCP_ELEMENTS=""
 if [ -n "$ROUTED_DIRECT_TCP_PAIRS" ]; then
   ROUTED_DIRECT_TCP_ELEMENTS="elements = { $ROUTED_DIRECT_TCP_PAIRS };"
+fi
+
+WIREGUARD_UDP_PAIRS="$(cat /run/sing-box/wireguard-udp-endpoints.nft)"
+WIREGUARD_UDP_ELEMENTS=""
+if [ -n "$WIREGUARD_UDP_PAIRS" ]; then
+  WIREGUARD_UDP_ELEMENTS="elements = { $WIREGUARD_UDP_PAIRS };"
 fi
 
 echo "[guard] Installing fail-closed nftables rules"
@@ -59,6 +65,11 @@ table inet proxy_guard {
         $ROUTED_DIRECT_TCP_ELEMENTS
     }
 
+    set wireguard_udp_endpoints {
+        type ipv4_addr . inet_service;
+        $WIREGUARD_UDP_ELEMENTS
+    }
+
     chain mark_output {
         type route hook output priority mangle; policy accept;
 
@@ -69,7 +80,7 @@ table inet proxy_guard {
         # Loopback is local-only.
         oifname "lo" return
 
-        # sing-box marks SOCKS transport and opted-in direct sockets with SO_MARK=0x3.
+        # sing-box marks SOCKS, WireGuard and opted-in direct sockets with SO_MARK=0x3.
         meta mark 0x3 return
         ct direction original ip daddr . tcp dport @direct_tcp_endpoints counter meta mark set 0x3 return
 
@@ -105,6 +116,9 @@ table inet proxy_guard {
         meta mark 0x3 ip daddr . tcp dport @direct_tcp_endpoints counter accept
         meta mark 0x3 ip daddr . tcp dport @routed_direct_tcp_endpoints counter accept
 
+        # Only marked WireGuard transport may use these exact UDP pairs.
+        meta mark 0x3 ip daddr . udp dport @wireguard_udp_endpoints counter accept
+
         # Workspace-originated traffic may leave only through the TUN.
         oifname "singbox-tun" counter accept
         counter drop
@@ -123,7 +137,7 @@ ip rule del priority 100 2>/dev/null || true
 ip rule del priority 101 2>/dev/null || true
 ip rule del priority 110 2>/dev/null || true
 
-# Inbound replies, SOCKS transport and permitted direct TCP use the Docker route.
+# Inbound replies, SOCKS and WireGuard transport and permitted direct TCP use the Docker route.
 ip rule add priority 100 fwmark 0x2/0xffffffff lookup main
 ip rule add priority 101 fwmark 0x3/0xffffffff lookup main
 

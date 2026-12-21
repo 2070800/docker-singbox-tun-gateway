@@ -84,7 +84,38 @@ jq '.route.rules[-1].ip_cidr = ["198.51.100.0/24"]' "$work/routed.json" > "$work
 expect_failure 'Marked direct rules require IPv4 addresses or /32 CIDRs' "$work/invalid-direct.json"
 unset DIRECT_TCP_ENDPOINTS
 
-# A failed reload clears the old direct sets before touching the guard.
+# Only marked WireGuard peers grant UDP transport. Do not copy tunnel
+# destinations, key material, duplicate pairs or unrelated endpoint types.
+test -z "$(cat "$work/wireguard-udp-endpoints.nft")"
+export WG_PEER=203.0.113.1 WG_PORT=51820
+jq '.endpoints = [
+  {type:"wireguard", routing_mark:3, system:false, peers:[
+    {address:"${WG_PEER}", port:"${WG_PORT}", allowed_ips:["192.0.2.0/24"]},
+    {address:"203.0.113.1", port:51820}]},
+  {type:"wireguard", routing_mark:"0x3", peers:[{address:"203.0.113.2", port:1234}]},
+  {type:"other", peers:[{address:"203.0.113.3", port:5555}]}
+]' "$root/config.json" > "$work/wg.json"
+render "$work/wg.json"
+test "$(cat "$work/wireguard-udp-endpoints.nft")" = '203.0.113.1 . 51820, 203.0.113.2 . 1234'
+jq -e '.endpoints[0].peers[0].port == 51820 and (has("wireguard_udp_endpoints") | not)' \
+  "$work/config.json" >/dev/null
+for invalid in 'peer.example' '::1' '203.0.113.256' '203.0.113.0/24' '203.0.113.1; accept'; do
+  WG_PEER="$invalid" expect_failure 'WireGuard peer address must be an IPv4 literal' "$work/wg.json"
+done
+WG_PEER=198.18.0.2 expect_failure 'TUN subnet overlaps WireGuard peer' "$work/wg.json"
+for invalid in 0 65536; do
+  WG_PORT="$invalid" expect_failure 'WireGuard peer port must be an integer' "$work/wg.json"
+done
+for edit in 'del(.routing_mark)' '.routing_mark = 1' '.peers = []' \
+            '.system = true' '.detour = "proxy"' 'del(.peers[0].port)' '.peers[0].port = 1.5'; do
+  jq ".endpoints[0] |= ($edit)" "$work/wg.json" > "$work/wg-invalid.json"
+  expect_failure 'WireGuard' "$work/wg-invalid.json"
+done
+unset WG_PEER WG_PORT
+render
+test -z "$(cat "$work/wireguard-udp-endpoints.nft")"
+
+# Revoke old direct and WireGuard permissions even when startup fails.
 mkdir "$work/bin"
 cat > "$work/bin/nft" <<'EOF'
 #!/bin/sh
@@ -107,8 +138,21 @@ if PATH="$work/bin:$PATH" TEST_RUNTIME="$work/runtime" TEST_RENDERER="$root/rend
 fi
 grep -F 'DIRECT_TCP_ENDPOINTS ports must be in 1..65535' "$work/stderr" >/dev/null
 printf '%s\n' 'flush set inet proxy_guard direct_tcp_endpoints' \
-  'flush set inet proxy_guard routed_direct_tcp_endpoints' > "$work/expected-batches"
+  'flush set inet proxy_guard routed_direct_tcp_endpoints' \
+  'flush set inet proxy_guard wireguard_udp_endpoints' > "$work/expected-batches"
 cmp "$work/expected-batches" "$work/nft-batches"
+
+# Generate the nft batch using stubs only. Stop before any policy routing.
+sed '/^echo "\[guard\] Installing policy routing/,$d' "$work/entrypoint.sh" > "$work/guard.sh"
+grep -q '^ip ' "$work/guard.sh" && exit 1
+printf '%s\n' '#!/bin/sh' 'test "$1" = check' > "$work/bin/sing-box"
+chmod +x "$work/bin/sing-box"
+PATH="$work/bin:$PATH" TEST_RUNTIME="$work/runtime" TEST_RENDERER="$root/render_config.sh" \
+  TEST_CONFIG="$work/wg.json" TEST_NFT_BATCHES="$work/guard-batches" \
+  WG_PEER=203.0.113.1 WG_PORT=51820 sh "$work/guard.sh" >/dev/null
+grep -F 'elements = { 203.0.113.1 . 51820, 203.0.113.2 . 1234 };' "$work/guard-batches" >/dev/null
+grep -F 'meta mark 0x3 ip daddr . udp dport @wireguard_udp_endpoints counter accept' \
+  "$work/guard-batches" >/dev/null
 
 # A complete custom config works without the bundled config's variables.
 jq '.outbounds[0].server = "192.0.2.20" |

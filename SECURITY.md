@@ -11,8 +11,9 @@ redacted configuration. Do not post credentials or sensitive network details.
 Security fixes target the latest release. No response-time or maintenance
 commitment is implied.
 
-The firewall only allows configured SOCKS5 transports and replies to inbound
-connections. This is a shared network namespace: a workload with `NET_ADMIN`,
+The firewall permits configured SOCKS5 transports, direct TCP exceptions, marked
+UDP to configured WireGuard peers and replies to inbound connections. In the
+shared network namespace, a workload with `NET_ADMIN`,
 privileged mode, or access to the Docker socket can defeat the protection.
 The built-in healthcheck measures local process and routing state; it does not
 verify upstream availability. Test network isolation in your actual deployment.

@@ -28,7 +28,7 @@ def ipv4:
   if type != "string" then false
   else test("\\A(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}\\z")
        and all(split(".")[]; tonumber <= 255) end;
-def tcp_port:
+def transport_port:
   if type == "number" then . >= 1 and . <= 65535 and . == floor else false end;
 def list:
   if type == "array" then . else [.] end;
@@ -40,13 +40,29 @@ def direct_tcp_endpoints:
     if length != 2 or (.[0] | ipv4 | not) or (.[1] | test("\\A[0-9]{1,5}\\z") | not)
     then fail("DIRECT_TCP_ENDPOINTS must contain comma-separated IPv4:port pairs")
     else {server: .[0], server_port: (.[1] | tonumber)} end |
-    if (.server_port | tcp_port | not)
+    if (.server_port | transport_port | not)
     then fail("DIRECT_TCP_ENDPOINTS ports must be in 1..65535")
     else . end
   ) | unique end;
 
 def mark_three:
   if type == "string" then test("\\A(0[xX])?0*3\\z") else . == 3 end;
+
+# Only the outer UDP transport needs a direct exception. Tunnel addresses
+# and allowed_ips describe the inner network and must never enter this set.
+def wireguard_udp_endpoints:
+  [.endpoints[]? | select(.type == "wireguard") |
+    if (.routing_mark | mark_three | not) then fail("WireGuard requires routing_mark 3")
+    elif .system == true or (.detour // "") != "" then
+      fail("WireGuard requires userspace mode without a detour")
+    elif (.peers | type) != "array" or (.peers | length) == 0 then
+      fail("WireGuard requires at least one peer")
+    else .peers[] |
+      if (.address | ipv4 | not) then fail("WireGuard peer address must be an IPv4 literal")
+      elif (.port | transport_port | not) then fail("WireGuard peer port must be an integer in 1..65535")
+      else {server: .address, server_port: .port} end
+    end
+  ] | unique;
 
 def routed_direct_tcp_endpoints:
   [.outbounds[] | select(.type == "direct" and (.routing_mark | mark_three)) |
@@ -70,7 +86,7 @@ def routed_direct_tcp_endpoints:
         then sub("/32\\z"; "") else fail("Marked direct rules require IPv4 addresses or /32 CIDRs") end
       )) as $addresses |
       (.port | list) as $ports |
-      if ($addresses | length) == 0 or ($ports | length) == 0 or any($ports[]; tcp_port | not)
+      if ($addresses | length) == 0 or ($ports | length) == 0 or any($ports[]; transport_port | not)
       then fail("Marked direct rules require at least one address and TCP ports in 1..65535")
       else $addresses[] as $address | $ports[] | {server: $address, server_port: .} end
     ] | unique
@@ -80,7 +96,7 @@ def validate_socks:
   if .type != "socks" then .
   elif .routing_mark != 3 then fail("Each SOCKS outbound requires routing_mark 3")
   elif (.server | ipv4 | not) then fail("Each SOCKS server must be an IPv4 literal")
-  elif (.server_port | tcp_port | not)
+  elif (.server_port | transport_port | not)
     then fail("SOCKS server_port must be an integer in 1..65535")
   elif (.version // "5") != "5" or (.network // "tcp") != "tcp"
     then fail("Only TCP SOCKS5 outbounds are supported")
@@ -104,7 +120,7 @@ def subnet:
     pow(2; 32 - $prefix) as $size |
     (($ip / $size | floor) * $size) as $first | [$first, $first + $size - 1]
   end;
-def validate_network($direct; $routed):
+def validate_network($direct; $routed; $wireguard):
   [.inbounds[]? | select(.type == "tun")] as $tuns |
   [$tuns[].interface_name] as $names |
   [
@@ -117,6 +133,7 @@ def validate_network($direct; $routed):
         {cidr: .dst, kind: "container route"}),
        (select(.gateway != null) | {cidr: .gateway, kind: "Docker gateway"}))),
     (.outbounds[] | select(.type == "socks") | {cidr: .server, kind: "SOCKS endpoint"}),
+    ($wireguard[] | {cidr: .server, kind: "WireGuard peer"}),
     ($direct[] | {cidr: .server, kind: "DIRECT_TCP_ENDPOINTS address"}),
     ($routed[] | {cidr: .server, kind: "marked direct rule address"})
   ] as $occupied |
@@ -131,9 +148,11 @@ try (
   direct_tcp_endpoints as $direct |
   (render | .outbounds |= map(validate_socks)) |
   routed_direct_tcp_endpoints as $routed |
-  if any(.outbounds[]; .type == "socks") then validate_network($direct; $routed)
+  wireguard_udp_endpoints as $wireguard |
+  if any(.outbounds[]; .type == "socks") then validate_network($direct; $routed; $wireguard)
   else fail("Configure at least one SOCKS outbound") end |
-  {config: ., direct_tcp_endpoints: $direct, routed_direct_tcp_endpoints: $routed}
+  {config: ., direct_tcp_endpoints: $direct, routed_direct_tcp_endpoints: $routed,
+   wireguard_udp_endpoints: $wireguard}
 ) catch (
   if startswith("CONFIG: ") then error(.)
   else fail("Invalid configuration structure") end

@@ -5,7 +5,8 @@ Repository: https://github.com/2070800/docker-singbox-tun-gateway
 
 A Linux sidecar that routes traffic from a shared network namespace through a
 sing-box TUN interface and TCP SOCKS5. nftables permits outbound transport to
-configured SOCKS endpoints and optional direct TCP endpoints. Replies to inbound
+configured SOCKS endpoints, optional direct TCP endpoints and marked WireGuard
+peers from a custom configuration. Replies to inbound
 connections are also allowed.
 
 ## Default configuration
@@ -119,12 +120,26 @@ A custom config must match the networking implemented in `entrypoint.sh`:
 
 - Use a TUN named `singbox-tun` with `auto_route: false` and `auto_redirect: false`.
 - Choose a TUN IPv4 subnet that does not overlap the container network, routes or
-  SOCKS servers. The bundled subnet is `198.18.0.1/30`.
+  SOCKS servers or WireGuard peer addresses. The bundled subnet is `198.18.0.1/30`.
 - Configure at least one TCP SOCKS5 outbound with an IPv4 server and
   `routing_mark: 3` on every SOCKS outbound.
 - Route upstream DNS through a SOCKS outbound as well.
-- Direct internet outbounds and other proxy protocols are not supported by the
-  firewall allowlist. Configure direct TCP exceptions through `DIRECT_TCP_ENDPOINTS`.
+- Configure direct TCP exceptions through `DIRECT_TCP_ENDPOINTS` or marked direct
+  route rules. For UDP transport, only the WireGuard peers below are supported.
+
+### WireGuard transport
+
+For a userspace WireGuard endpoint in `endpoints[]`, set `routing_mark` to
+`3`, omit `detour`, and set `system` to `false`. Each peer needs a literal IPv4
+`address` and an integer `port` from 1 to 65535. The renderer expands placeholders
+before validating and deduplicating the pairs. For example, a peer at
+`203.0.113.1:51820` permits marked UDP only to that exact destination.
+The firewall does not grant direct access to the peer's `allowed_ips`.
+
+Route the desired tunnel destinations to the endpoint tag before any general
+UDP or ICMP rejection rule. Keep the required SOCKS outbound for other traffic.
+On restart, the gateway clears previously permitted WireGuard peers before
+validating the replacement configuration.
 
 The inbound firewall currently permits TCP ports 2222 and 8080. If workloads
 listen on other ports, update that list in `entrypoint.sh` as well as Compose.
